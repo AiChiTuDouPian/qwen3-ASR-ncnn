@@ -1,0 +1,38 @@
+# ============================================================
+# Qwen3-ASR-ncnn .gitignore
+# 代码放 GitHub，模型权重（ncnn .bin/.param，约 3.2GB）放 Hugging Face
+# ============================================================
+
+# ---- 模型权重（从 Hugging Face 下载，不放 GitHub） ----
+assets/
+
+# ---- 构建产物 ----
+build/
+build_fast/
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+
+# ---- Python 缓存 ----
+__pycache__/
+*.pyc
+
+# ---- 临时 / 调试产物（非导出管线） ----
+_tmp_*
+_decode*
+asr_result*.txt
+byte_encoder_*.txt
+*.decoded
+
+# ---- HF 上传脚本（HF 专用，含令牌占位，不入库） ----
+upload_hf.py
+
+# ---- 项目本地数据 ----
+.workbuddy/
+
+# ---- python 草稿 / 临时脚本（非导出管线） ----
+python/_*.py
+python/_*.txt
+python/__pycache__/

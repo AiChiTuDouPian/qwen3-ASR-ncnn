@@ -1,0 +1,27 @@
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+   ----------------------------------------------------------------------
+
+   本仓库包含两部分内容：
+
+   1. 转换与推理代码（src/、example/、CMakeLists.txt 等）：以 Apache 2.0 许可发布。
+   2. 模型权重（assets/ 下的 *.ncnn.bin / *.ncnn.param 及词表文件）：
+      由 Qwen/Qwen3-ASR（版权所有 © 阿里巴巴）经 pnnx 转换而来，
+      遵循 Qwen3-ASR 的原始许可（Apache 2.0）。
+      原始模型：https://huggingface.co/Qwen/Qwen3-ASR
+
+   使用本仓库即表示你同意同时遵守上述两部分对应的许可条款。
