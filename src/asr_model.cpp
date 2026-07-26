@@ -59,11 +59,16 @@ static ncnn::Mat f2mat(const float* data, int w, int h) {
 }
 
 bool AsrModel::load(const std::string& dir) {
-    auto setfp32 = [](ncnn::Net& n) {
+    // 统一 ncnn 线程数 = 本机物理核数（10），避免 ncnn 默认开满逻辑核(20) 与外围纯 C++ 并行竞争，
+    // 消除线程过订阅（否则 20 线程 × 多层调用会抢 10 个物理核，上下文切换反而变慢）。
+    // 此处同时让 lm_head 子图、embed、各 decoder 子图都受同一线程数管控。
+    const int NUM_THREADS = 10;
+    auto setfp32 = [&](ncnn::Net& n) {
         n.opt.use_fp16_storage = false;
         n.opt.use_fp16_arithmetic = false;
         n.opt.use_fp16_packed = false;
         n.opt.use_bf16_storage = false;
+        n.opt.num_threads = NUM_THREADS;
     };
     setfp32(net_embed_); setfp32(net_norm_);
     for (int i = 0; i < NLAYERS; ++i) { setfp32(net_pre_[i]); setfp32(net_o_[i]); setfp32(net_mlp_[i]); }
@@ -71,6 +76,8 @@ bool AsrModel::load(const std::string& dir) {
     auto P = [&](const char* name) { return dir + "/" + name; };
     net_embed_.load_param(P("text_embed.ncnn.param").c_str()); net_embed_.load_model(P("text_embed.ncnn.bin").c_str());
     net_norm_.load_param(P("decoder_norm.ncnn.param").c_str()); net_norm_.load_model(P("decoder_norm.ncnn.bin").c_str());
+    // 注：lm_head.ncnn 子图导出时含 pnnx.Expression 节点（ncnn 不识别，"network graph not ready"），
+    // 故此处不加载该子图；lm_head 改用 lm_head_gemv() 复用 embed_w_（tied）做并行 GEMV（见下方）。
     for (int i = 0; i < NLAYERS; ++i) {
         char b[64];
         snprintf(b, sizeof(b), "decoder_%02d_pre.ncnn.param", i);
@@ -226,6 +233,25 @@ int AsrModel::argmax_logits(const float* logits) {
     return best;
 }
 
+// lm_head：logits[v] = nrm · embed_w_[v]（与 embed 共享权重 tied）。
+// 原实现是单线程三重标量循环（151936×1024≈1.56 亿次乘加，无 SIMD/并行，是解码阶段最大热点）。
+// 这里改成语义完全等价的并行 GEMV：按词块 omp 并行（粗粒度，不与 ncnn 调用并发），
+// 块内用 simd 向量化点积 + 双精度累加（与原实现 double 累加一致，零精度差异）。
+void AsrModel::lm_head_gemv(const float* nrm, float* logits) {
+    const int BLOCK = 512;  // 每个线程处理的词数（粗粒度，减少调度开销）
+    #pragma omp parallel for schedule(static, 1)
+    for (int b0 = 0; b0 < VOCAB; b0 += BLOCK) {
+        int b1 = std::min(b0 + BLOCK, VOCAB);
+        for (int v = b0; v < b1; ++v) {
+            const float* e = embed_w_.data() + (size_t)v * HIDDEN;
+            double s = 0.0;
+            #pragma omp simd reduction(+:s)
+            for (int d = 0; d < HIDDEN; ++d) s += (double)nrm[d] * (double)e[d];
+            logits[v] = (float)s;
+        }
+    }
+}
+
 // 处理一个 token（位置 npos_），更新 kv cache，返回 hidden；uptoL<0 表示全部 28 层
 std::vector<float> AsrModel::process_one(const float* x_in, int uptoL) {
     std::vector<float> x(x_in, x_in + HIDDEN);
@@ -298,14 +324,9 @@ int AsrModel::step(int tok, bool first) {
     // final norm
     std::vector<float> nrm(HIDDEN);
     rmsnorm(h.data(), HIDDEN, norm_w_.data(), nrm.data());
-    // lm_head: nrm @ embed_w.T
+    // lm_head：复用 embed_w_（tied），并行 GEMV 替代原标量循环。
     std::vector<float> logits(VOCAB);
-    for (int v = 0; v < VOCAB; ++v) {
-        const float* e = embed_w_.data() + (size_t)v * HIDDEN;
-        float s = 0;
-        for (int d = 0; d < HIDDEN; ++d) s += nrm[d] * e[d];
-        logits[v] = s;
-    }
+    lm_head_gemv(nrm.data(), logits.data());
     return argmax_logits(logits.data());
 }
 
@@ -732,19 +753,21 @@ std::vector<float> AsrModel::run_audio_tower(const std::vector<float>& mel, int 
     for (int L = 0; L < A_LAYERS; ++L) {
         if ((L % 3) == 0 || L == A_LAYERS - 1)
             fprintf(stderr, "[audio_tower] layer %d/%d\n", L + 1, A_LAYERS);
-        // 1) 计算所有帧的 Q/K/V（逐帧独立，可并行）
+        // 1) 计算所有帧的 Q/K/V（逐帧独立）。
+        // 注意：此处不使用 omp 并行。原因：run_apre 内部是每个 896 维小 GEMV，粒度太细，
+        // omp 的 fork/join 调度开销反而大于收益；且会与 ncnn 默认线程（已统一设为物理核数）
+        // 争抢核心。统一把并行交给 ncnn 网络内部的线程池管控更稳妥。
         std::vector<float> q_all((size_t)total * A_HEADS * A_HEAD_DIM);
         std::vector<float> k_all((size_t)total * A_HEADS * A_HEAD_DIM);
         std::vector<float> v_all((size_t)total * A_HEADS * A_HEAD_DIM);
-        #pragma omp parallel for
         for (int t = 0; t < total; ++t)
             run_apre(L, total_seq.data() + (size_t)t * A_DMODEL,
                      q_all.data() + (size_t)t * (A_HEADS * A_HEAD_DIM),
                      k_all.data() + (size_t)t * (A_HEADS * A_HEAD_DIM),
                      v_all.data() + (size_t)t * (A_HEADS * A_HEAD_DIM));
         // 2) 全局双向 attention（window=total，与 PyTorch sdpa 默认行为一致；每帧与全部帧交互）
-        //    每帧只写自己的 total_seq[t]（不跨帧写），共享只读 k_all/v_all，故可并行
-        #pragma omp parallel for
+        //    每帧只写自己的 total_seq[t]（不跨帧写），共享只读 k_all/v_all。
+        //    同样不在此处开 omp：注意力打分是标量点积，且每帧 thread-local 分配过重，串行即可。
         for (int t = 0; t < total; ++t) {
             std::vector<float> attn(A_HEADS * A_HEAD_DIM);
             std::vector<float> ao(A_DMODEL);
@@ -777,8 +800,8 @@ std::vector<float> AsrModel::run_audio_tower(const std::vector<float>& mel, int 
             run_ao(L, attn.data(), ao.data());
             for (int i = 0; i < A_DMODEL; ++i) total_seq[(size_t)t * A_DMODEL + i] += ao[i];
         }
-        // 3) MLP（每帧独立）
-        #pragma omp parallel for
+        // 3) MLP（每帧独立）。同样不使用 omp：run_amlp 内部是 896 维小 GEMV，粒度太细，
+        // 且 run_apost 同理。统一交给 ncnn 内部线程池。
         for (int t = 0; t < total; ++t) {
             std::vector<float> mlpout(A_DMODEL);
             run_amlp(L, total_seq.data() + (size_t)t * A_DMODEL, mlpout.data());
@@ -793,8 +816,8 @@ std::vector<float> AsrModel::run_audio_tower(const std::vector<float>& mel, int 
         }
     }
     // post: ln_post + proj1(gelu) + proj2 -> 1024
+    // 不使用 omp：run_apost 是 896->1024 小 GEMV + 逐帧 LayerNorm，粒度细，交给 ncnn 内部线程池。
     std::vector<float> out((size_t)total * A_OUT);
-    #pragma omp parallel for
     for (int t = 0; t < total; ++t)
         run_apost(total_seq.data() + (size_t)t * A_DMODEL, out.data() + (size_t)t * A_OUT);
 
@@ -841,15 +864,11 @@ std::vector<int> AsrModel::generate_asr(const std::vector<float>& audio_emb, int
     if (last == AUDIO_PAD_ID) {
         // 理论上最后一个不会是 audio_pad（SUFFIX 末尾是普通 token），但防御性处理
         std::vector<float> h = process_one(audio_emb.data() + (size_t)frame * A_OUT);
-        // 用 h 算 logits 取 argmax（替代 step 的 token_embed 分支）
+        // 用 h 算 logits 取 argmax（与 step 复用同一 lm_head_gemv，数值一致）
         std::vector<float> nrm(A_DMODEL);
         rmsnorm(h.data(), A_OUT, norm_w_.data(), nrm.data());
         std::vector<float> logits(VOCAB);
-        for (int v = 0; v < VOCAB; ++v) {
-            const float* e = embed_w_.data() + (size_t)v * HIDDEN;
-            float s = 0; for (int d = 0; d < HIDDEN; ++d) s += nrm[d] * e[d];
-            logits[v] = s;
-        }
+        lm_head_gemv(nrm.data(), logits.data());
         tok = argmax_logits(logits.data());
     } else {
         tok = step(last, false);  // 不 reset

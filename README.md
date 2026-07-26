@@ -1,3 +1,17 @@
+---
+license: apache-2.0
+language:
+- zh
+- ja
+- en
+library_name: ncnn
+tags:
+- automatic-speech-recognition
+- qwen3-asr
+- ncnn
+- cpp
+---
+
 # Qwen3-ASR-ncnn (wen3-ASR-ncnn)
 
 纯 C++ 端到端的 **Qwen3-ASR** 语音识别推理实现，基于 [ncnn](https://github.com/Tencent/ncnn) 框架。

@@ -138,6 +138,9 @@ private:
     void rope_rotate_half(const float* x, int dim, const float* cosv, const float* sinv, float* out);
     void build_rope(int pos, float* cosv, float* sinv);  // cosv/sinv: [HEAD_DIM/2]
     int  argmax_logits(const float* logits);
+    // lm_head：logits[v] = nrm · embed_w_[v]（与 embed 共享权重 tied）。V=151936 为粗粒度，
+    // 用 omp 按词块并行 + simd 向量化点积，替换原单线程标量三重循环（约 1.56 亿次乘加）。
+    void lm_head_gemv(const float* nrm, float* logits);
     // 处理单个 token（位置 npos_），更新 KV cache，返回 hidden；uptoL<0 表示全部层
     std::vector<float> process_one(const float* x_in, int uptoL = -1);
 
